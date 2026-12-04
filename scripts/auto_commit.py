@@ -7,7 +7,7 @@ import json
 import os
 import random
 import subprocess
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 DEFAULT_MIN_COMMITS = 10
@@ -79,11 +79,21 @@ def update_stats_data(
     if len(recent_days) > MAX_RECENT_DAYS:
         kept_keys = sorted(recent_days.keys())[-MAX_RECENT_DAYS:]
         recent_days = {key: recent_days[key] for key in kept_keys}
+    else:
+        recent_days = dict(sorted(recent_days.items()))
+
+    existing_last_date = stats.get("last_run_date")
+    if existing_last_date and existing_last_date > date_str:
+        last_run_date = existing_last_date
+        last_run_commits = stats.get("last_run_commits", run_commits)
+    else:
+        last_run_date = date_str
+        last_run_commits = run_commits
 
     return {
         "total_bot_commits": stats.get("total_bot_commits", 0) + 1,
-        "last_run_date": date_str,
-        "last_run_commits": run_commits,
+        "last_run_date": last_run_date,
+        "last_run_commits": last_run_commits,
         "last_updated_utc": timestamp_iso,
         "recent_days": recent_days,
     }
@@ -107,11 +117,15 @@ def append_monthly_log(
         handle.write(entry)
 
 
-def run_git(repo_dir: Path, *args: str) -> None:
+def run_git(repo_dir: Path, *args: str, extra_env: dict[str, str] | None = None) -> None:
     """Execute a git command inside repo_dir and fail fast on non-zero exit."""
+    env = os.environ.copy()
+    if extra_env:
+        env.update(extra_env)
     subprocess.run(
         ["git", *args],
         cwd=repo_dir,
+        env=env,
         check=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -119,18 +133,35 @@ def run_git(repo_dir: Path, *args: str) -> None:
     )
 
 
+def resolve_commit_timestamp(target_date: str | None, index: int) -> str:
+    """Return an ISO-8601 UTC timestamp for either now or a spaced slot on target_date."""
+    if target_date is None:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    base = datetime.strptime(target_date, "%Y-%m-%d").replace(
+        hour=4, minute=0, second=0, tzinfo=timezone.utc
+    )
+    slot = base + timedelta(minutes=(index - 1) * 20)
+    return slot.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def create_daily_commits(
     repo_dir: Path,
     min_commits: int = DEFAULT_MIN_COMMITS,
     max_commits: int = DEFAULT_MAX_COMMITS,
     explicit_count: int | None = None,
+    target_date: str | None = None,
     dry_run: bool = False,
 ) -> int:
     """Generate between min_commits and max_commits git commits in repo_dir."""
     total_commits = choose_commit_count(min_commits, max_commits, explicit_count)
-    now_utc = datetime.now(timezone.utc)
-    date_str = now_utc.strftime("%Y-%m-%d")
-    month_str = now_utc.strftime("%Y-%m")
+    if target_date is not None:
+        parsed_date = datetime.strptime(target_date, "%Y-%m-%d")
+        date_str = parsed_date.strftime("%Y-%m-%d")
+        month_str = parsed_date.strftime("%Y-%m")
+    else:
+        now_utc = datetime.now(timezone.utc)
+        date_str = now_utc.strftime("%Y-%m-%d")
+        month_str = now_utc.strftime("%Y-%m")
 
     if dry_run:
         print(f"[dry-run] Planned {total_commits} commits for {date_str} in {repo_dir}")
@@ -144,7 +175,7 @@ def create_daily_commits(
     stats_path.parent.mkdir(parents=True, exist_ok=True)
 
     for idx in range(1, total_commits + 1):
-        commit_time = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        commit_time = resolve_commit_timestamp(target_date, idx)
         prefix, note = COMMIT_TEMPLATES[(idx - 1) % len(COMMIT_TEMPLATES)]
 
         append_monthly_log(
@@ -173,7 +204,12 @@ def create_daily_commits(
         run_git(repo_dir, "add", rel_log, rel_stats)
 
         commit_message = f"{prefix}: {note} (#{idx}/{total_commits} on {date_str})"
-        run_git(repo_dir, "commit", "-m", commit_message)
+        date_env = (
+            {"GIT_AUTHOR_DATE": commit_time, "GIT_COMMITTER_DATE": commit_time}
+            if target_date is not None
+            else None
+        )
+        run_git(repo_dir, "commit", "-m", commit_message, extra_env=date_env)
 
     print(f"Created {total_commits} commits for {date_str}.")
     return total_commits
@@ -210,6 +246,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Exact number of commits to create (overrides --min/--max)",
     )
     parser.add_argument(
+        "--date",
+        dest="target_date",
+        type=str,
+        default=None,
+        help="Target UTC date in YYYY-MM-DD format (defaults to today)",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         default=parse_bool(os.getenv("DRY_RUN")),
@@ -226,6 +269,7 @@ def main() -> int:
         min_commits=args.min_commits,
         max_commits=args.max_commits,
         explicit_count=args.explicit_count,
+        target_date=args.target_date,
         dry_run=args.dry_run,
     )
     return 0

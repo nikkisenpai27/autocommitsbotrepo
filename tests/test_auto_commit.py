@@ -94,6 +94,35 @@ class AutoCommitTests(unittest.TestCase):
             ).strip()
             self.assertEqual(status, "")
 
+    def test_backdated_commits_use_target_date(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            self._init_temp_repo(repo_dir)
+
+            created = auto_commit.create_daily_commits(
+                repo_dir=repo_dir,
+                explicit_count=3,
+                target_date="2026-12-01",
+                dry_run=False,
+            )
+            self.assertEqual(created, 3)
+
+            author_date = subprocess.check_output(
+                ["git", "log", "-1", "--format=%aI"],
+                cwd=repo_dir,
+                text=True,
+            ).strip()
+            committer_date = subprocess.check_output(
+                ["git", "log", "-1", "--format=%cI"],
+                cwd=repo_dir,
+                text=True,
+            ).strip()
+            self.assertTrue(author_date.startswith("2026-12-01T"))
+            self.assertTrue(committer_date.startswith("2026-12-01T"))
+
+            stats = json.loads((repo_dir / "data" / "stats.json").read_text(encoding="utf-8"))
+            self.assertEqual(stats["recent_days"]["2026-12-01"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()
