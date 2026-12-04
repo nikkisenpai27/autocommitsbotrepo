@@ -122,6 +122,64 @@ class AutoCommitTests(unittest.TestCase):
 
             stats = json.loads((repo_dir / "data" / "stats.json").read_text(encoding="utf-8"))
             self.assertEqual(stats["recent_days"]["2026-12-01"], 3)
+            self.assertEqual(stats["current_streak_days"], 1)
+            self.assertEqual(stats["streak_start_date"], "2026-12-01")
+            self.assertEqual(stats["streak_end_date"], "2026-12-01")
+
+    def test_compute_streak_summary_handles_gaps(self) -> None:
+        summary = auto_commit.compute_streak_summary(
+            ["2020-01-01", "2020-01-02", "2020-01-04", "2020-01-05", "2020-01-06"]
+        )
+        self.assertEqual(summary["streak_start_date"], "2020-01-04")
+        self.assertEqual(summary["streak_end_date"], "2020-01-06")
+        self.assertEqual(summary["current_streak_days"], 3)
+        self.assertEqual(summary["longest_streak_days"], 3)
+        self.assertEqual(summary["total_active_days"], 5)
+
+    def test_backfill_commits_skips_existing_and_updates_streak(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_dir = Path(tmp)
+            self._init_temp_repo(repo_dir)
+
+            auto_commit.create_daily_commits(
+                repo_dir=repo_dir,
+                explicit_count=2,
+                target_date="2020-01-02",
+                dry_run=False,
+            )
+
+            created = auto_commit.backfill_commits(
+                repo_dir=repo_dir,
+                start_date="2020-01-01",
+                end_date="2020-01-03",
+                explicit_count=2,
+                skip_existing=True,
+                dry_run=False,
+            )
+            self.assertEqual(created, 4)
+
+            rev_count = subprocess.check_output(
+                ["git", "rev-list", "--count", "HEAD"],
+                cwd=repo_dir,
+                text=True,
+            ).strip()
+            self.assertEqual(int(rev_count), 1 + 2 + 4)
+
+            stats = json.loads((repo_dir / "data" / "stats.json").read_text(encoding="utf-8"))
+            self.assertEqual(stats["total_bot_commits"], 6)
+            self.assertEqual(stats["streak_start_date"], "2020-01-01")
+            self.assertEqual(stats["streak_end_date"], "2020-01-03")
+            self.assertEqual(stats["current_streak_days"], 3)
+            self.assertEqual(stats["longest_streak_days"], 3)
+            self.assertEqual(stats["total_active_days"], 3)
+            self.assertEqual(stats["monthly_commits"]["2020-01"], 6)
+
+            status = subprocess.check_output(
+                ["git", "status", "--porcelain"],
+                cwd=repo_dir,
+                text=True,
+            ).strip()
+            self.assertEqual(status, "")
 
 
 if __name__ == "__main__":
