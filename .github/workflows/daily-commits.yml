@@ -2,19 +2,20 @@ name: Daily Auto Commits
 
 on:
   schedule:
-    # Runs once daily at 03:17 UTC (08:47 IST), avoiding top-of-hour queue congestion
-    - cron: '17 3 * * *'
+    # Runs once daily at 00:23 UTC (05:53 IST), avoiding top-of-hour queue congestion
+    # and leaving buffer for GitHub Actions cron delays so runs stay on the target UTC date.
+    - cron: '23 0 * * *'
   workflow_dispatch:
     inputs:
       min_commits:
         description: 'Minimum commits to create in this run'
         required: false
-        default: '10'
+        default: '100'
         type: string
       max_commits:
         description: 'Maximum commits to create in this run'
         required: false
-        default: '15'
+        default: '200'
         type: string
       dry_run:
         description: 'Preview planned commits without committing or pushing'
@@ -32,6 +33,7 @@ concurrency:
 jobs:
   auto-commit:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -51,10 +53,10 @@ jobs:
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
 
-      - name: Generate 10 to 15 daily commits
+      - name: Generate 100 to 200 daily commits
         env:
-          MIN_COMMITS: ${{ inputs.min_commits || vars.MIN_COMMITS || '10' }}
-          MAX_COMMITS: ${{ inputs.max_commits || vars.MAX_COMMITS || '15' }}
+          MIN_COMMITS: ${{ inputs.min_commits || vars.MIN_COMMITS || '100' }}
+          MAX_COMMITS: ${{ inputs.max_commits || vars.MAX_COMMITS || '200' }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
         run: python scripts/auto_commit.py
 

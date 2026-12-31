@@ -1,4 +1,4 @@
-"""Daily auto-commit bot that records 10 to 15 structured log commits per run."""
+"""Daily auto-commit bot that records 100 to 200 structured log commits per run."""
 
 from __future__ import annotations
 
@@ -11,9 +11,10 @@ import subprocess
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-DEFAULT_MIN_COMMITS = 10
-DEFAULT_MAX_COMMITS = 15
+DEFAULT_MIN_COMMITS = 100
+DEFAULT_MAX_COMMITS = 200
 MAX_RECENT_DAYS = 90
+HEARTBEAT_REL_PATH = "data/heartbeat.txt"
 LOG_ENTRY_TS_RE = re.compile(r"^- `(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)` \|")
 
 COMMIT_TEMPLATES = (
@@ -49,6 +50,30 @@ def choose_commit_count(
     if max_commits < min_commits:
         raise ValueError("max_commits must be greater than or equal to min_commits")
     return random.randint(min_commits, max_commits)
+
+
+def allocate_day_counts(
+    num_days: int,
+    min_commits: int = DEFAULT_MIN_COMMITS,
+    max_commits: int = DEFAULT_MAX_COMMITS,
+    explicit_count: int | None = None,
+    total_commits: int | None = None,
+) -> list[int]:
+    """Return a list of per-day commit counts, optionally hitting an exact total."""
+    if num_days < 0:
+        raise ValueError("num_days must be non-negative")
+    if num_days == 0:
+        return []
+    if total_commits is not None:
+        if total_commits < 1:
+            raise ValueError("total_commits must be at least 1")
+        base, rem = divmod(total_commits, num_days)
+        counts: list[int] = []
+        for idx in range(num_days):
+            extra = 1 if ((idx + 1) * rem) // num_days > (idx * rem) // num_days else 0
+            counts.append(base + extra)
+        return counts
+    return [choose_commit_count(min_commits, max_commits, explicit_count) for _ in range(num_days)]
 
 
 def load_stats(stats_path: Path) -> dict:
@@ -287,90 +312,31 @@ def run_git_output(repo_dir: Path, *args: str) -> str:
     return result.stdout.strip()
 
 
-def resolve_commit_timestamp(target_date: str | None, index: int) -> str:
-    """Return an ISO-8601 UTC timestamp for either now or a spaced slot on target_date."""
+def resolve_commit_timestamp(
+    target_date: str | None,
+    index: int,
+    total: int | None = None,
+) -> str:
+    """Return an ISO-8601 UTC timestamp strictly inside target_date (or now)."""
     if target_date is None:
         return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    base = datetime.strptime(target_date, "%Y-%m-%d").replace(
-        hour=4, minute=0, second=0, tzinfo=timezone.utc
+
+    day_start = datetime.strptime(target_date, "%Y-%m-%d").replace(
+        hour=0, minute=0, second=0, tzinfo=timezone.utc
     )
-    slot = base + timedelta(minutes=(index - 1) * 20)
-    return slot.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if total is not None and total > 60:
+        # Spread evenly across 00:00:00Z..23:59:59Z so high daily counts never spill into next day.
+        offset_sec = min(86399, (index - 1) * 86399 // (total - 1))
+        return (day_start + timedelta(seconds=offset_sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-
-def create_daily_commits(
-    repo_dir: Path,
-    min_commits: int = DEFAULT_MIN_COMMITS,
-    max_commits: int = DEFAULT_MAX_COMMITS,
-    explicit_count: int | None = None,
-    target_date: str | None = None,
-    dry_run: bool = False,
-) -> int:
-    """Generate between min_commits and max_commits git commits in repo_dir."""
-    total_commits = choose_commit_count(min_commits, max_commits, explicit_count)
-    if target_date is not None:
-        parsed_date = datetime.strptime(target_date, "%Y-%m-%d")
-        date_str = parsed_date.strftime("%Y-%m-%d")
-        month_str = parsed_date.strftime("%Y-%m")
+    base = day_start + timedelta(hours=4)
+    max_offset = 86399 - 4 * 3600
+    if total is not None and total > 1:
+        step = min(1200, max_offset // (total - 1))
+        offset_sec = min(max_offset, (index - 1) * step)
     else:
-        now_utc = datetime.now(timezone.utc)
-        date_str = now_utc.strftime("%Y-%m-%d")
-        month_str = now_utc.strftime("%Y-%m")
-
-    if dry_run:
-        print(f"[dry-run] Planned {total_commits} commits for {date_str} in {repo_dir}")
-        for idx in range(1, total_commits + 1):
-            prefix, note = COMMIT_TEMPLATES[(idx - 1) % len(COMMIT_TEMPLATES)]
-            print(f"[dry-run] {prefix}: {note} (#{idx}/{total_commits} on {date_str})")
-        return total_commits
-
-    logs_dir = repo_dir / "logs"
-    log_path = logs_dir / f"{month_str}.md"
-    stats_path = repo_dir / "data" / "stats.json"
-    stats_path.parent.mkdir(parents=True, exist_ok=True)
-    daily_counts, _ = collect_log_daily_counts(logs_dir)
-
-    for idx in range(1, total_commits + 1):
-        commit_time = resolve_commit_timestamp(target_date, idx)
-        prefix, note = COMMIT_TEMPLATES[(idx - 1) % len(COMMIT_TEMPLATES)]
-
-        append_monthly_log(
-            log_path=log_path,
-            month_str=month_str,
-            timestamp_iso=commit_time,
-            index=idx,
-            total=total_commits,
-            note=note,
-        )
-        daily_counts[date_str] = daily_counts.get(date_str, 0) + 1
-
-        stats = load_stats(stats_path)
-        updated_stats = update_stats_data(
-            stats=stats,
-            date_str=date_str,
-            run_commits=idx,
-            timestamp_iso=commit_time,
-            daily_counts=daily_counts,
-        )
-        stats_path.write_text(
-            json.dumps(updated_stats, indent=2) + "\n",
-            encoding="utf-8",
-        )
-
-        rel_log = str(log_path.relative_to(repo_dir))
-        rel_stats = str(stats_path.relative_to(repo_dir))
-        run_git(repo_dir, "add", rel_log, rel_stats)
-
-        commit_message = f"{prefix}: {note} (#{idx}/{total_commits} on {date_str})"
-        date_env = (
-            {"GIT_AUTHOR_DATE": commit_time, "GIT_COMMITTER_DATE": commit_time}
-            if target_date is not None
-            else None
-        )
-        run_git(repo_dir, "commit", "-m", commit_message, extra_env=date_env)
-
-    print(f"Created {total_commits} commits for {date_str}.")
-    return total_commits
+        offset_sec = min(max_offset, (index - 1) * 1200)
+    return (base + timedelta(seconds=offset_sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _write_fast_import_data(stream, payload: bytes) -> None:
@@ -379,63 +345,56 @@ def _write_fast_import_data(stream, payload: bytes) -> None:
     stream.write(b"\n")
 
 
-def backfill_commits(
+def _get_git_identity(repo_dir: Path) -> tuple[str, str]:
+    """Resolve git author/committer name and email from env or repository config."""
+    name = os.environ.get("GIT_AUTHOR_NAME") or run_git_output(repo_dir, "config", "user.name")
+    email = os.environ.get("GIT_AUTHOR_EMAIL") or run_git_output(repo_dir, "config", "user.email")
+    if not name or not email:
+        raise RuntimeError("git user.name and user.email must be configured before committing")
+    return name, email
+
+
+def _commit_plan_fast_import(
     repo_dir: Path,
-    start_date: str,
-    end_date: str,
-    min_commits: int = DEFAULT_MIN_COMMITS,
-    max_commits: int = DEFAULT_MAX_COMMITS,
-    explicit_count: int | None = None,
-    skip_existing: bool = True,
-    dry_run: bool = False,
+    plan: list[tuple[str, int]],
+    use_now: bool = False,
+    progress_every: int = 0,
 ) -> int:
-    """Backfill commits across [start_date, end_date] inclusive using git fast-import."""
-    start_d = date.fromisoformat(start_date)
-    end_d = date.fromisoformat(end_date)
-    if end_d < start_d:
-        raise ValueError("end_date must be on or after start_date")
+    """Emit all planned commits via git fast-import, keeping packfiles compact.
+
+    Intermediate commits for a day update data/heartbeat.txt (tiny blob). The final commit
+    for each day appends that day's entries to logs/YYYY-MM.md, and the final commit of the
+    entire run updates data/stats.json.
+    """
+    total_planned = sum(count for _, count in plan)
+    if total_planned == 0:
+        return 0
+
+    if run_git_output(repo_dir, "status", "--porcelain"):
+        raise RuntimeError("Working tree must be clean before creating commits")
 
     logs_dir = repo_dir / "logs"
     stats_path = repo_dir / "data" / "stats.json"
     daily_counts, latest_ts = collect_log_daily_counts(logs_dir)
-
-    plan: list[tuple[str, int]] = []
-    cur = start_d
-    while cur <= end_d:
-        day_str = cur.isoformat()
-        if not (skip_existing and day_str in daily_counts):
-            count = choose_commit_count(min_commits, max_commits, explicit_count)
-            plan.append((day_str, count))
-        cur += timedelta(days=1)
-
-    total_planned = sum(count for _, count in plan)
-    if dry_run:
-        print(
-            f"[dry-run] Planned {total_planned} commits across {len(plan)} days "
-            f"({start_date} to {end_date}) in {repo_dir}"
-        )
-        return total_planned
-
-    if not plan:
-        print(f"No missing dates between {start_date} and {end_date}.")
-        return 0
-
-    if run_git_output(repo_dir, "status", "--porcelain"):
-        raise RuntimeError("Working tree must be clean before running backfill_commits")
-
-    author_name = run_git_output(repo_dir, "config", "user.name")
-    author_email = run_git_output(repo_dir, "config", "user.email")
-    head_ref = run_git_output(repo_dir, "symbolic-ref", "HEAD")
-
     stats = load_stats(stats_path)
     if latest_ts and (not stats.get("last_updated_utc") or latest_ts > stats["last_updated_utc"]):
         stats["last_updated_utc"] = latest_ts
 
-    month_buffers: dict[str, str] = {}
+    author_name, author_email = _get_git_identity(repo_dir)
+    head_ref = run_git_output(repo_dir, "symbolic-ref", "HEAD")
+
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    now_unix = int(now_dt.timestamp())
+
+    month_buffers: dict[str, bytearray] = {}
     mark_id = 0
+    last_date_str = ""
+    last_day_total = 0
+    last_commit_time = now_iso
 
     proc = subprocess.Popen(
-        ["git", "fast-import", "--quiet"],
+        ["git", "fast-import", "--quiet", "--depth=50"],
         cwd=repo_dir,
         stdin=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -445,34 +404,39 @@ def backfill_commits(
 
     try:
         for date_str, day_total in plan:
+            if day_total < 1:
+                continue
             month_str = date_str[:7]
             if month_str not in month_buffers:
                 existing_log = logs_dir / f"{month_str}.md"
                 if existing_log.exists():
-                    month_buffers[month_str] = existing_log.read_text(encoding="utf-8")
+                    month_buffers[month_str] = bytearray(existing_log.read_bytes())
                 else:
-                    month_buffers[month_str] = f"# Activity Log ({month_str})\n\n"
+                    month_buffers[month_str] = bytearray(
+                        f"# Activity Log ({month_str})\n\n".encode("utf-8")
+                    )
 
+            day_entries: list[bytes] = []
             for idx in range(1, day_total + 1):
                 mark_id += 1
-                commit_time = resolve_commit_timestamp(date_str, idx)
-                unix_ts = int(
-                    datetime.strptime(commit_time, "%Y-%m-%dT%H:%M:%SZ")
-                    .replace(tzinfo=timezone.utc)
-                    .timestamp()
-                )
+                if use_now:
+                    commit_time = now_iso
+                    unix_ts = now_unix
+                else:
+                    commit_time = resolve_commit_timestamp(date_str, idx, day_total)
+                    unix_ts = int(
+                        datetime.strptime(commit_time, "%Y-%m-%dT%H:%M:%SZ")
+                        .replace(tzinfo=timezone.utc)
+                        .timestamp()
+                    )
+
                 prefix, note = COMMIT_TEMPLATES[(idx - 1) % len(COMMIT_TEMPLATES)]
                 entry = f"- `{commit_time}` | Commit `{idx}/{day_total}` | {note}\n"
-                month_buffers[month_str] += entry
+                day_entries.append(entry.encode("utf-8"))
                 daily_counts[date_str] = daily_counts.get(date_str, 0) + 1
-
-                stats = update_stats_data(
-                    stats=stats,
-                    date_str=date_str,
-                    run_commits=idx,
-                    timestamp_iso=commit_time,
-                    daily_counts=daily_counts,
-                )
+                last_date_str = date_str
+                last_day_total = day_total
+                last_commit_time = commit_time
 
                 commit_message = f"{prefix}: {note} (#{idx}/{day_total} on {date_str})"
                 parent_ref = f"{head_ref}^0" if mark_id == 1 else f":{mark_id - 1}"
@@ -486,12 +450,29 @@ def backfill_commits(
                 _write_fast_import_data(proc.stdin, commit_message.encode("utf-8"))
                 proc.stdin.write(f"from {parent_ref}\n".encode("utf-8"))
 
-                proc.stdin.write(f"M 100644 inline logs/{month_str}.md\n".encode("utf-8"))
-                _write_fast_import_data(proc.stdin, month_buffers[month_str].encode("utf-8"))
+                heartbeat = f"{commit_time} | Commit {idx}/{day_total} | {note}\n".encode("utf-8")
+                proc.stdin.write(f"M 100644 inline {HEARTBEAT_REL_PATH}\n".encode("utf-8"))
+                _write_fast_import_data(proc.stdin, heartbeat)
 
-                stats_bytes = (json.dumps(stats, indent=2) + "\n").encode("utf-8")
-                proc.stdin.write(b"M 100644 inline data/stats.json\n")
-                _write_fast_import_data(proc.stdin, stats_bytes)
+                if idx == day_total:
+                    month_buffers[month_str].extend(b"".join(day_entries))
+                    proc.stdin.write(f"M 100644 inline logs/{month_str}.md\n".encode("utf-8"))
+                    _write_fast_import_data(proc.stdin, bytes(month_buffers[month_str]))
+
+                if mark_id == total_planned:
+                    updated_stats = update_stats_data(
+                        stats=stats,
+                        date_str=last_date_str,
+                        run_commits=last_day_total,
+                        timestamp_iso=last_commit_time,
+                        daily_counts=daily_counts,
+                    )
+                    stats_bytes = (json.dumps(updated_stats, indent=2) + "\n").encode("utf-8")
+                    proc.stdin.write(b"M 100644 inline data/stats.json\n")
+                    _write_fast_import_data(proc.stdin, stats_bytes)
+
+                if progress_every and mark_id % progress_every == 0:
+                    print(f"[progress] {mark_id}/{total_planned} commits emitted (at {date_str})")
 
         proc.stdin.close()
         stderr_output = proc.stderr.read().decode("utf-8", errors="replace")
@@ -509,8 +490,99 @@ def backfill_commits(
         raise
 
     run_git(repo_dir, "reset", "--hard", "HEAD")
-    print(f"Created {total_planned} commits across {len(plan)} days ({start_date} to {end_date}).")
-    return total_planned
+    return mark_id
+
+
+def create_daily_commits(
+    repo_dir: Path,
+    min_commits: int = DEFAULT_MIN_COMMITS,
+    max_commits: int = DEFAULT_MAX_COMMITS,
+    explicit_count: int | None = None,
+    target_date: str | None = None,
+    dry_run: bool = False,
+) -> int:
+    """Generate between min_commits and max_commits git commits in repo_dir."""
+    total_commits = choose_commit_count(min_commits, max_commits, explicit_count)
+    if target_date is not None:
+        parsed_date = datetime.strptime(target_date, "%Y-%m-%d")
+        date_str = parsed_date.strftime("%Y-%m-%d")
+    else:
+        date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    if dry_run:
+        print(f"[dry-run] Planned {total_commits} commits for {date_str} in {repo_dir}")
+        for idx in range(1, total_commits + 1):
+            prefix, note = COMMIT_TEMPLATES[(idx - 1) % len(COMMIT_TEMPLATES)]
+            print(f"[dry-run] {prefix}: {note} (#{idx}/{total_commits} on {date_str})")
+        return total_commits
+
+    created = _commit_plan_fast_import(
+        repo_dir=repo_dir,
+        plan=[(date_str, total_commits)],
+        use_now=(target_date is None),
+    )
+    print(f"Created {created} commits for {date_str}.")
+    return created
+
+
+def backfill_commits(
+    repo_dir: Path,
+    start_date: str,
+    end_date: str,
+    min_commits: int = DEFAULT_MIN_COMMITS,
+    max_commits: int = DEFAULT_MAX_COMMITS,
+    explicit_count: int | None = None,
+    total_commits: int | None = None,
+    skip_existing: bool = True,
+    dry_run: bool = False,
+    progress_every: int = 0,
+) -> int:
+    """Backfill commits across [start_date, end_date] inclusive using git fast-import."""
+    start_d = date.fromisoformat(start_date)
+    end_d = date.fromisoformat(end_date)
+    if end_d < start_d:
+        raise ValueError("end_date must be on or after start_date")
+
+    logs_dir = repo_dir / "logs"
+    daily_counts, _ = collect_log_daily_counts(logs_dir)
+
+    target_days: list[str] = []
+    cur = start_d
+    while cur <= end_d:
+        day_str = cur.isoformat()
+        if not (skip_existing and day_str in daily_counts):
+            target_days.append(day_str)
+        cur += timedelta(days=1)
+
+    counts = allocate_day_counts(
+        num_days=len(target_days),
+        min_commits=min_commits,
+        max_commits=max_commits,
+        explicit_count=explicit_count,
+        total_commits=total_commits,
+    )
+    plan = [(day_str, count) for day_str, count in zip(target_days, counts) if count > 0]
+    total_planned = sum(count for _, count in plan)
+
+    if dry_run:
+        print(
+            f"[dry-run] Planned {total_planned} commits across {len(plan)} days "
+            f"({start_date} to {end_date}) in {repo_dir}"
+        )
+        return total_planned
+
+    if not plan:
+        print(f"No missing dates between {start_date} and {end_date}.")
+        return 0
+
+    created = _commit_plan_fast_import(
+        repo_dir=repo_dir,
+        plan=plan,
+        use_now=False,
+        progress_every=progress_every,
+    )
+    print(f"Created {created} commits across {len(plan)} days ({start_date} to {end_date}).")
+    return created
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -527,21 +599,28 @@ def build_parser() -> argparse.ArgumentParser:
         dest="min_commits",
         type=int,
         default=int(os.getenv("MIN_COMMITS", str(DEFAULT_MIN_COMMITS))),
-        help="Minimum commits per run (default: 10)",
+        help="Minimum commits per run (default: 100)",
     )
     parser.add_argument(
         "--max",
         dest="max_commits",
         type=int,
         default=int(os.getenv("MAX_COMMITS", str(DEFAULT_MAX_COMMITS))),
-        help="Maximum commits per run (default: 15)",
+        help="Maximum commits per run (default: 200)",
     )
     parser.add_argument(
         "--count",
         dest="explicit_count",
         type=int,
         default=None,
-        help="Exact number of commits to create (overrides --min/--max)",
+        help="Exact number of commits to create per day (overrides --min/--max)",
+    )
+    parser.add_argument(
+        "--total-commits",
+        dest="total_commits",
+        type=int,
+        default=None,
+        help="Exact total number of commits to spread evenly across backfill date range",
     )
     parser.add_argument(
         "--date",
@@ -570,6 +649,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not skip dates that already have logged commits during range backfill",
     )
     parser.add_argument(
+        "--progress-every",
+        dest="progress_every",
+        type=int,
+        default=0,
+        help="Print progress every N commits during backfill (0 disables)",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         default=parse_bool(os.getenv("DRY_RUN")),
@@ -592,8 +678,10 @@ def main() -> int:
             min_commits=args.min_commits,
             max_commits=args.max_commits,
             explicit_count=args.explicit_count,
+            total_commits=args.total_commits,
             skip_existing=not args.no_skip_existing,
             dry_run=args.dry_run,
+            progress_every=args.progress_every,
         )
         return 0
 
